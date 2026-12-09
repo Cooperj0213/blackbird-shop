@@ -42,6 +42,7 @@ const empOptions = (role, selected) => `<option value="">-</option>` + employees
 // ---------------- router ----------------
 const routes = [
   [/^#\/login$/, viewLogin],
+  [/^#\/wip$/, viewWip],
   [/^#\/board$/, viewBoard],
   [/^#\/customers$/, viewCustomers],
   [/^#\/customers\/new$/, viewCustomerNew],
@@ -53,8 +54,9 @@ const routes = [
   [/^#\/settings$/, viewSettings],
 ];
 async function route() {
-  const hash = location.hash || '#/board';
-  document.body.classList.toggle('dashboard', hash.startsWith('#/board'));
+  const hash = location.hash || '#/wip';
+  document.body.classList.toggle('dashboard', hash.startsWith('#/board') || hash.startsWith('#/wip'));
+  document.body.classList.toggle('wide', hash.startsWith('#/wip'));
   document.body.classList.toggle('login-page', hash.startsWith('#/login'));
   document.querySelector('.topbar').style.display = hash.startsWith('#/login') ? 'none' : '';
   document.querySelectorAll('#nav a').forEach((a) => a.classList.toggle('active', hash.startsWith(a.getAttribute('href'))));
@@ -62,7 +64,7 @@ async function route() {
     const m = hash.match(re);
     if (m) { try { await fn(...m.slice(1)); } catch (err) { $app.innerHTML = `<div class="panel">${esc(err.message)}</div>`; } return; }
   }
-  location.hash = '#/board';
+  location.hash = '#/wip';
 }
 window.addEventListener('hashchange', route);
 
@@ -71,7 +73,135 @@ function viewLogin() {
   $app.innerHTML = `<div class="panel login"><img src="/emblem.png" alt="Blackbird Motor Works"><h1>Shop sign in</h1>
     <form id="f"><label>Shop password</label><input type="password" name="password" autofocus required>
     <p><button>Sign in</button></p></form></div>`;
-  on('#f', 'submit', async (e) => { e.preventDefault(); await api('/api/login', { method: 'POST', body: formData(e.target) }); location.hash = '#/board'; });
+  on('#f', 'submit', async (e) => { e.preventDefault(); await api('/api/login', { method: 'POST', body: formData(e.target) }); location.hash = '#/wip'; });
+}
+
+
+// ---------------- work in progress (list view, the landing screen) ----------------
+const ICON = {
+  plus: '<path d="M12 5v14M5 12h14"/>',
+  person: '<circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 4-6 8-6s8 2 8 6"/>',
+  cal: '<rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4"/>',
+  clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 3"/>',
+  chart: '<path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/>',
+  gear: '<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1L7 17M17 7l2.1-2.1"/>',
+  book: '<path d="M4 4h7a3 3 0 0 1 3 3v13a2 2 0 0 0-2-2H4zM20 4h-6M20 4v14h-6"/>',
+  cards: '<rect x="3" y="4" width="5" height="16"/><rect x="10" y="4" width="5" height="10"/><rect x="17" y="4" width="4" height="13"/>',
+};
+const icon = (k) => `<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${ICON[k]}</svg>`;
+const OPEN_STATUSES = ['estimate', 'approved', 'in_progress', 'waiting_parts', 'ready'];
+const TYPE_OF = (s) => (s === 'estimate' || s === 'declined' ? 'EST' : s === 'invoiced' || s === 'paid' ? 'INV' : 'RO');
+const WIP_COLS = [
+  { k: 'type', label: 'Type', get: (r) => TYPE_OF(r.status) },
+  { k: 'number', label: 'Number', get: (r) => r.number, num: true },
+  { k: 'customer', label: 'Customer', get: (r) => [r.last_name, r.first_name].filter(Boolean).join(', ') || r.company },
+  { k: 'phone', label: 'Phone', get: (r) => r.phone },
+  { k: 'plate', label: 'Plate', get: (r) => r.plate },
+  { k: 'color', label: 'Color', get: (r) => r.color },
+  { k: 'vin', label: 'VIN', get: (r) => r.vin },
+  { k: 'vehicle', label: 'Vehicle', get: (r) => vehName(r) },
+  { k: 'concern', label: 'Concern', get: (r) => r.concern },
+  { k: 'promised', label: 'Promised', get: (r) => r.promised_at || '' },
+  { k: 'writer', label: 'Writer', get: (r) => r.advisor_name || '' },
+  { k: 'tech', label: 'Tech', get: (r) => r.tech_name || '' },
+  { k: 'status', label: 'Status', get: (r) => STATUS_LABEL[r.status] },
+  { k: 'in', label: 'Time in', get: (r) => r.created_at },
+  { k: 'total', label: 'Total', get: (r) => r.total_cents, num: true },
+];
+const wipState = JSON.parse(localStorage.getItem('bb_wip') || '{"sort":"number","dir":-1,"filter":"","showInv":true,"hidden":["phone","color","concern"]}');
+const saveWip = () => localStorage.setItem('bb_wip', JSON.stringify({ ...wipState, sel: undefined }));
+
+async function viewWip() {
+  const [ros, settings] = await Promise.all([api('/api/ros?status=estimate,approved,in_progress,waiting_parts,ready,invoiced'), api('/api/settings'), loadEmployees()]);
+  const shortDate = (s) => { if (!s) return ''; const d = new Date(s.includes('T') ? s : s.replace(' ', 'T') + 'Z'); return d.toLocaleDateString([], { month: 'numeric', day: 'numeric', year: '2-digit' }) + ' ' + d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }); };
+  const cols = WIP_COLS.filter((c) => !wipState.hidden.includes(c.k));
+  const draw = () => {
+    const f = wipState.filter.toLowerCase();
+    let rows = ros.filter((r) => wipState.showInv || r.status !== 'invoiced');
+    if (f) rows = rows.filter((r) => WIP_COLS.some((c) => String(c.get(r) ?? '').toLowerCase().includes(f)));
+    const col = WIP_COLS.find((c) => c.k === wipState.sort) || WIP_COLS[1];
+    rows.sort((a, b) => { const x = col.get(a) ?? '', y = col.get(b) ?? ''; return (col.num ? x - y : String(x).localeCompare(String(y))) * wipState.dir; });
+    const cell = (c, r) => {
+      if (c.k === 'type') return `<span class="tbadge ${TYPE_OF(r.status)}">${TYPE_OF(r.status)}</span>`;
+      if (c.k === 'status') return r.status === 'invoiced' ? `<span class="pill invoiced">Invoiced${r.paid_cents ? ' (part paid)' : ''}</span>`
+        : `<select class="cell-status" data-id="${r.id}">${OPEN_STATUSES.map((s) => `<option value="${s}" ${s === r.status ? 'selected' : ''}>${STATUS_LABEL[s]}</option>`).join('')}</select>`;
+      if (c.k === 'tech') return r.status === 'invoiced' ? esc(r.tech_name || '') : `<select class="cell-tech" data-id="${r.id}">${empOptions('tech', r.tech_id)}</select>`;
+      if (c.k === 'promised') { const late = r.promised_at && new Date(r.promised_at) < new Date() && r.status !== 'invoiced'; return `<span class="${late ? 'late' : ''}">${esc(shortDate(r.promised_at))}</span>`; }
+      if (c.k === 'in') return esc(shortDate(r.created_at));
+      if (c.k === 'total') return r.line_count ? money(r.status === 'invoiced' ? r.total_cents - r.paid_cents : r.total_cents) : '';
+      if (c.k === 'vin') return `<span class="mono">${esc(r.vin)}</span>`;
+      return esc(c.get(r));
+    };
+    $app.querySelector('#grid').innerHTML = `<table class="wip"><thead><tr>${cols.map((c) => `<th data-k="${c.k}" class="${c.num ? 'num' : ''}">${c.label}${wipState.sort === c.k ? (wipState.dir > 0 ? ' ▲' : ' ▼') : ''}</th>`).join('')}</tr></thead>
+      <tbody>${rows.map((r) => `<tr data-id="${r.id}" class="${r.id === wipState.sel ? 'sel' : ''} st-${r.status}">${cols.map((c) => `<td class="${c.num ? 'num' : ''}">${cell(c, r)}</td>`).join('')}</tr>`).join('') ||
+      `<tr><td colspan="${cols.length}" class="muted" style="padding:24px;text-align:center">No open work. Start one with New ticket.</td></tr>`}</tbody></table>`;
+    $app.querySelector('#count').textContent = `${rows.length} of ${ros.length} tickets` + (wipState.sel ? ` · #${(ros.find((r) => r.id === wipState.sel) || {}).number || ''} selected` : '');
+    $app.querySelectorAll('.wipactions button[data-need]').forEach((b) => (b.disabled = !wipState.sel));
+    $app.querySelectorAll('th[data-k]').forEach((th) => th.addEventListener('click', () => {
+      if (wipState.sort === th.dataset.k) wipState.dir *= -1; else { wipState.sort = th.dataset.k; wipState.dir = 1; } saveWip(); draw();
+    }));
+    $app.querySelectorAll('tbody tr[data-id]').forEach((tr) => {
+      tr.addEventListener('click', (e) => { if (e.target.closest('select')) return; wipState.sel = Number(tr.dataset.id); draw(); });
+      tr.addEventListener('dblclick', (e) => { if (!e.target.closest('select')) location.hash = `#/ro/${tr.dataset.id}`; });
+    });
+    $app.querySelectorAll('.cell-status').forEach((sel) => sel.addEventListener('change', async () => {
+      try { const r = await api(`/api/ros/${sel.dataset.id}/status`, { method: 'POST', body: { status: sel.value } }); Object.assign(ros.find((x) => x.id === r.id), { status: r.status }); toast('Status updated'); }
+      catch (err) { toast(err.message, true); } draw();
+    }));
+    $app.querySelectorAll('.cell-tech').forEach((sel) => sel.addEventListener('change', async () => {
+      try { await api(`/api/ros/${sel.dataset.id}`, { method: 'PUT', body: { tech_id: sel.value ? Number(sel.value) : null } });
+        Object.assign(ros.find((x) => x.id === Number(sel.dataset.id)), { tech_id: sel.value ? Number(sel.value) : null, tech_name: sel.selectedOptions[0].textContent }); toast('Tech assigned'); }
+      catch (err) { toast(err.message, true); } draw();
+    }));
+  };
+  $app.innerHTML = `
+    <div class="wipbar">
+      <a href="#/customers" title="Start a new estimate or repair order">${icon('plus')}<span>New ticket</span></a>
+      <a href="#/customers">${icon('person')}<span>Customers</span></a>
+      <a href="#/schedule">${icon('cal')}<span>Schedule</span></a>
+      <a href="#/clock">${icon('clock')}<span>Time clock</span></a>
+      <a href="#/reports">${icon('chart')}<span>Reports</span></a>
+      <a href="#/board">${icon('cards')}<span>Card board</span></a>
+      <a href="#/settings">${icon('gear')}<span>Settings</span></a>
+      ${settings.repair_info_url ? `<a href="${esc(settings.repair_info_url)}" target="_blank" rel="noopener">${icon('book')}<span>Repair info</span></a>` : ''}
+      <span class="spacer"></span>
+      <input id="wipfilter" placeholder="Find (name, plate, VIN, RO #...)" value="${esc(wipState.filter)}">
+    </div>
+    <div class="panel wippanel"><div id="grid"></div></div>
+    <div class="wipactions">
+      <label class="chk"><input type="checkbox" id="showinv" ${wipState.showInv ? 'checked' : ''}> Show unpaid invoices</label>
+      <details class="colpick"><summary>Columns</summary><div class="colmenu">${WIP_COLS.map((c) => `<label class="chk"><input type="checkbox" data-col="${c.k}" ${wipState.hidden.includes(c.k) ? '' : 'checked'}> ${c.label}</label>`).join('')}</div></details>
+      <span id="count" class="muted"></span><span class="spacer"></span>
+      <button class="secondary" data-act="appt">Appointment</button>
+      <button class="secondary" data-need data-act="pay">Payment</button>
+      <button class="secondary" data-need data-act="print">Print</button>
+      <button data-need data-act="open">Detail</button>
+    </div>`;
+  let t; $app.querySelector('#wipfilter').addEventListener('input', (e) => { clearTimeout(t); t = setTimeout(() => { wipState.filter = e.target.value; saveWip(); draw(); }, 150); });
+  $app.querySelector('#showinv').addEventListener('change', (e) => { wipState.showInv = e.target.checked; saveWip(); draw(); });
+  $app.querySelectorAll('[data-col]').forEach((cb) => cb.addEventListener('change', () => {
+    wipState.hidden = WIP_COLS.filter((c) => !$app.querySelector(`[data-col="${c.k}"]`).checked).map((c) => c.k); saveWip(); viewWip();
+  }));
+  $app.querySelectorAll('.wipactions button').forEach((b) => b.addEventListener('click', () => {
+    const id = wipState.sel;
+    if (b.dataset.act === 'appt') location.hash = '#/schedule';
+    else if (id && b.dataset.act === 'open') location.hash = `#/ro/${id}`;
+    else if (id && b.dataset.act === 'pay') { location.hash = `#/ro/${id}`; setTimeout(() => document.getElementById('pay')?.scrollIntoView({ behavior: 'smooth' }), 600); }
+    else if (id && b.dataset.act === 'print') { location.hash = `#/ro/${id}`; setTimeout(() => window.print(), 900); }
+  }));
+  // Keyboard: arrows move the selection, Enter opens it, typing jumps to Find.
+  document.onkeydown = (e) => {
+    if (location.hash !== '#/wip' && location.hash !== '') return;
+    if (e.target.matches('input, select, textarea')) return;
+    const ids = [...$app.querySelectorAll('tbody tr[data-id]')].map((tr) => Number(tr.dataset.id));
+    const i = ids.indexOf(wipState.sel);
+    if (e.key === 'ArrowDown') { wipState.sel = ids[Math.min(ids.length - 1, i + 1)]; draw(); e.preventDefault(); }
+    else if (e.key === 'ArrowUp') { wipState.sel = ids[Math.max(0, i - 1)]; draw(); e.preventDefault(); }
+    else if (e.key === 'Enter' && wipState.sel) location.hash = `#/ro/${wipState.sel}`;
+    else if (e.key.length === 1 && !e.ctrlKey && !e.metaKey) $app.querySelector('#wipfilter').focus();
+  };
+  if (wipState.sel && !ros.some((r) => r.id === wipState.sel)) wipState.sel = undefined;
+  draw();
 }
 
 // ---------------- job board ----------------
@@ -79,7 +209,7 @@ async function viewBoard() {
   const ros = await api('/api/ros?status=estimate,approved,in_progress,waiting_parts,ready');
   const cols = ['estimate', 'approved', 'in_progress', 'waiting_parts', 'ready'];
   $app.innerHTML = `<div class="toolbar"><h1 style="margin:0">Job board</h1><span class="spacer"></span>
-      <a class="btn" href="#/customers">+ New repair order</a></div>
+      <a class="btn secondary" href="#/wip">List view</a> <a class="btn" href="#/customers">+ New repair order</a></div>
     <div class="board">${cols.map((s) => `<div class="col"><h3>${STATUS_LABEL[s]} (${ros.filter((r) => r.status === s).length})</h3>
       ${ros.filter((r) => r.status === s).map((r) => `<div class="card" data-id="${r.id}"><b>#${r.number} ${esc(vehName(r))}</b>
         <span class="muted">${esc(custName(r))}</span><br>${esc((r.concern || '').slice(0, 70))}
@@ -366,6 +496,7 @@ async function viewSettings() {
       <div class="row">${f('shop_supplies_pct', 'Shop supplies % of labor', 'number')}${cents('shop_supplies_cap_cents', 'Shop supplies cap ($, 0 = none)')}${f('tax_rate_pct', 'Sales tax rate %', 'number')}</div>
       <div class="row">${chk('tax_parts', 'Tax parts')}${chk('tax_labor', 'Tax labor')}${chk('tax_fees', 'Tax fees and shop supplies')}</div>
       <div class="row"><div><label>Parts markup matrix (JSON, optional): [{"max_cost_cents":1000,"markup_pct":150}, ...]</label><textarea name="parts_matrix">${esc(s.parts_matrix)}</textarea></div></div>
+      <div class="row"><div><label>Repair info link (e.g. your ProDemand login page, opens from the work list)</label><input name="repair_info_url" value="${esc(s.repair_info_url)}" placeholder="https://"></div></div>
       <div class="row"><div><label>Invoice footer</label><input name="invoice_footer" value="${esc(s.invoice_footer)}"></div></div>
       <p class="muted">Check the tax rate and what is taxable with the shop's accountant. The app applies exactly what is set here.</p>
       <button>Save settings</button></form>

@@ -214,12 +214,24 @@ app.get('/api/ros', async (c) => {
   const status = c.req.query('status');
   const where = status ? 'WHERE r.status IN (' + status.split(',').map(() => '?').join(',') + ')' : '';
   const args = status ? status.split(',') : [];
-  return c.json(await all(c.env.DB, `
-    SELECT r.id, r.number, r.status, r.concern, r.promised_at, r.created_at, r.updated_at, r.total_cents,
-           c.first_name, c.last_name, c.company, v.year, v.make, v.model, t.name AS tech_name
+  const rows = await all(c.env.DB, `
+    SELECT r.id, r.number, r.status, r.concern, r.promised_at, r.created_at, r.updated_at, r.total_cents, r.tech_id, r.advisor_id,
+           r.vehicle_id, r.customer_id, c.first_name, c.last_name, c.company, c.phone,
+           v.year, v.make, v.model, v.vin, v.plate, v.color, t.name AS tech_name, a.name AS advisor_name,
+           COALESCE((SELECT SUM(amount_cents) FROM payments p WHERE p.ro_id = r.id), 0) AS paid_cents,
+           (SELECT COUNT(*) FROM ro_lines l WHERE l.ro_id = r.id) AS line_count
     FROM repair_orders r JOIN customers c ON c.id = r.customer_id JOIN vehicles v ON v.id = r.vehicle_id
-    LEFT JOIN employees t ON t.id = r.tech_id ${where}
-    ORDER BY r.updated_at DESC LIMIT 200`, ...args));
+    LEFT JOIN employees t ON t.id = r.tech_id LEFT JOIN employees a ON a.id = r.advisor_id ${where}
+    ORDER BY r.number DESC LIMIT 500`, ...args);
+  // Open tickets don't have frozen totals yet, so work them out from their lines.
+  const open = rows.filter((r: any) => !LOCKED.has(r.status));
+  if (open.length) {
+    const lines = await all<Line & { ro_id: number }>(c.env.DB,
+      `SELECT * FROM ro_lines WHERE ro_id IN (${open.map(() => '?').join(',')})`, ...open.map((r: any) => r.id));
+    const s = calcSettings(await loadSettings(c.env.DB));
+    for (const r of open as any[]) r.total_cents = computeTotals(lines.filter((l) => l.ro_id === r.id), s).total_cents;
+  }
+  return c.json(rows);
 });
 
 app.post('/api/ros', async (c) => {
