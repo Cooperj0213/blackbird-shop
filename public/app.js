@@ -54,6 +54,9 @@ const routes = [
 ];
 async function route() {
   const hash = location.hash || '#/board';
+  document.body.classList.toggle('dashboard', hash.startsWith('#/board'));
+  document.body.classList.toggle('login-page', hash.startsWith('#/login'));
+  document.querySelector('.topbar').style.display = hash.startsWith('#/login') ? 'none' : '';
   document.querySelectorAll('#nav a').forEach((a) => a.classList.toggle('active', hash.startsWith(a.getAttribute('href'))));
   for (const [re, fn] of routes) {
     const m = hash.match(re);
@@ -65,7 +68,7 @@ window.addEventListener('hashchange', route);
 
 // ---------------- login ----------------
 function viewLogin() {
-  $app.innerHTML = `<div class="panel login"><h1>Sign in</h1>
+  $app.innerHTML = `<div class="panel login"><img src="/emblem.png" alt="Blackbird Motor Works"><h1>Shop sign in</h1>
     <form id="f"><label>Shop password</label><input type="password" name="password" autofocus required>
     <p><button>Sign in</button></p></form></div>`;
   on('#f', 'submit', async (e) => { e.preventDefault(); await api('/api/login', { method: 'POST', body: formData(e.target) }); location.hash = '#/board'; });
@@ -188,7 +191,7 @@ function renderRo(ro, settings) {
       <td class="num no-print">${locked ? '' : `<button class="small secondary toggle" data-id="${l.id}">${l.approved ? 'Decline' : 'Approve'}</button> <button class="small danger del" data-id="${l.id}">✕</button>`}</td></tr>`;
   const t = ro.totals;
   $app.innerHTML = `
-    <div class="invoice-only"><h1>${esc(settings.shop_name)}</h1><p>${esc(settings.shop_address)}<br>${esc(settings.shop_phone)}</p></div>
+    <div class="invoice-only"><img src="/emblem.png" alt="" style="float:right"><h1>${esc(settings.shop_name)}</h1><p>${esc(settings.shop_address)}<br>${esc(settings.shop_phone)}</p></div>
     <div class="toolbar"><h1 style="margin:0">${docTitle} #${ro.number}</h1> ${pill(ro.status)}<span class="spacer"></span>
       <span class="no-print">${next.map((s) => `<button class="secondary status" data-s="${s}">${s === 'ready' && ro.status === 'invoiced' ? 'Reopen' : 'Mark ' + esc(STATUS_LABEL[s])}</button>`).join(' ')}
       <button class="secondary" onclick="window.print()">Print</button></span></div>
