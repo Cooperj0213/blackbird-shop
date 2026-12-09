@@ -5,7 +5,7 @@
   "compatibility_date": "2026-12-01",
   "assets": { "directory": "./public", "binding": "ASSETS", "run_worker_first": ["/api/*"] },
   "d1_databases": [
-    { "binding": "DB", "database_name": "blackbird-shop", "database_id": "REPLACE_AFTER_wrangler_d1_create", "migrations_dir": "migrations" }
+    { "binding": "DB", "database_name": "blackbird-shop", "database_id": "ea74333a-689a-4109-892c-fa32b58db3ea", "migrations_dir": "migrations" }
   ],
   "observability": { "enabled": true }
 }
