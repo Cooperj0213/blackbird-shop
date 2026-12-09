@@ -116,3 +116,28 @@ label.chk input { width: auto; }
 .colpick summary { cursor: pointer; padding: 4px 8px; border: 1px solid var(--line); background: #fff; border-radius: 2px; }
 .colmenu { position: absolute; bottom: calc(100% + 4px); left: 0; background: #fff; border: 1px solid var(--line); box-shadow: 0 4px 12px rgba(0,0,0,.15); padding: 6px 4px; z-index: 3; display: grid; grid-template-columns: 1fr 1fr; min-width: 260px; }
 .colmenu label { padding: 2px 6px; }
+
+/* ---------- Texts ---------- */
+.small { font-size: .8rem; }
+button.small, .btn.small { padding: 4px 8px; font-size: .75rem; }
+.unread-badge, .badge { display: inline-block; min-width: 18px; padding: 0 5px; border-radius: 9px; background: var(--accent); color: #fff; font-size: .7rem; font-style: normal; font-weight: 700; text-align: center; line-height: 18px; }
+.topbar .unread-badge { background: #fff; color: var(--accent); }
+.wipbar a.has-badge { position: relative; }
+.wipbar a.has-badge .unread-badge { position: absolute; top: 2px; right: 14px; }
+.texts { display: grid; grid-template-columns: 320px 1fr; gap: 12px; }
+@media (max-width: 800px) { .texts { grid-template-columns: 1fr; } }
+.convos { max-height: calc(100vh - 160px); overflow: auto; padding: 10px; }
+.convo { display: block; padding: 8px; border-bottom: 1px solid var(--line); color: var(--ink); text-decoration: none; border-left: 3px solid transparent; }
+.convo:hover { background: #f7eaea; } .convo.on { border-left-color: var(--accent); background: #f7eaea; }
+.thread { display: flex; flex-direction: column; min-height: 60vh; }
+.bubbles { flex: 1; overflow: auto; max-height: calc(100vh - 300px); padding: 8px 4px; display: flex; flex-direction: column; gap: 8px; }
+.bubble { max-width: 75%; padding: 8px 12px; border-radius: 12px; word-break: break-word; }
+.bubble > div:first-child { white-space: pre-wrap; }
+.unread-badge[hidden], .badge[hidden] { display: none; }
+.bubble.in { align-self: flex-start; background: #ececec; border-bottom-left-radius: 2px; }
+.bubble.out { align-self: flex-end; background: var(--accent); color: #fff; border-bottom-right-radius: 2px; }
+.bubble.out a { color: #fff; }
+.bubble .meta { font-size: .7rem; opacity: .75; margin-top: 4px; }
+.reply textarea { min-height: 70px; }
+.reply > div { display: flex; justify-content: space-between; align-items: center; margin-top: 6px; }
+.sim { margin-top: 16px; padding-top: 10px; border-top: 1px dashed var(--line); display: grid; gap: 6px; }

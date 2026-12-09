@@ -49,6 +49,8 @@ const routes = [
   [/^#\/customers\/(\d+)$/, viewCustomer],
   [/^#\/ro\/(\d+)$/, viewRo],
   [/^#\/schedule$/, viewSchedule],
+  [/^#\/texts$/, viewTexts],
+  [/^#\/texts\/(.+)$/, viewTexts],
   [/^#\/clock$/, viewClock],
   [/^#\/reports$/, viewReports],
   [/^#\/settings$/, viewSettings],
@@ -60,6 +62,7 @@ async function route() {
   document.body.classList.toggle('login-page', hash.startsWith('#/login'));
   document.querySelector('.topbar').style.display = hash.startsWith('#/login') ? 'none' : '';
   document.querySelectorAll('#nav a').forEach((a) => a.classList.toggle('active', hash.startsWith(a.getAttribute('href'))));
+  if (!hash.startsWith('#/login')) refreshUnread();
   for (const [re, fn] of routes) {
     const m = hash.match(re);
     if (m) { try { await fn(...m.slice(1)); } catch (err) { $app.innerHTML = `<div class="panel">${esc(err.message)}</div>`; } return; }
@@ -86,6 +89,7 @@ const ICON = {
   chart: '<path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/>',
   gear: '<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1L7 17M17 7l2.1-2.1"/>',
   book: '<path d="M4 4h7a3 3 0 0 1 3 3v13a2 2 0 0 0-2-2H4zM20 4h-6M20 4v14h-6"/>',
+  chat: '<path d="M4 5h16v11H9l-5 4z"/>',
   cards: '<rect x="3" y="4" width="5" height="16"/><rect x="10" y="4" width="5" height="10"/><rect x="17" y="4" width="4" height="13"/>',
 };
 const icon = (k) => `<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${ICON[k]}</svg>`;
@@ -159,6 +163,7 @@ async function viewWip() {
       <a href="#/customers" title="Start a new estimate or repair order">${icon('plus')}<span>New ticket</span></a>
       <a href="#/customers">${icon('person')}<span>Customers</span></a>
       <a href="#/schedule">${icon('cal')}<span>Schedule</span></a>
+      <a href="#/texts" class="has-badge">${icon('chat')}<span>Texts</span><i class="unread-badge" hidden></i></a>
       <a href="#/clock">${icon('clock')}<span>Time clock</span></a>
       <a href="#/reports">${icon('chart')}<span>Reports</span></a>
       <a href="#/board">${icon('cards')}<span>Card board</span></a>
@@ -370,6 +375,7 @@ function renderRo(ro, settings) {
       </table>
       ${!locked && t.gross_profit_cents !== undefined ? `<p class="muted no-print">Gross profit on this RO: ${money(t.gross_profit_cents)} (${t.total_cents - t.tax_cents ? Math.round((t.gross_profit_cents / (t.total_cents - t.tax_cents)) * 100) : 0}%)</p>` : ''}
     </div>
+    ${textPanel(ro)}
     <div class="panel"><h2>Payments</h2>
       ${ro.payments.length ? `<table>${ro.payments.map((p) => `<tr><td>${esc(fmtDate(p.paid_at))}</td><td>${esc(p.method)} ${esc(p.reference)}</td><td class="num">${money(p.amount_cents)}</td>
         <td class="num no-print"><button class="small danger delpay" data-id="${p.id}">Remove</button></td></tr>`).join('')}</table>` : '<p class="muted">No payments yet.</p>'}
@@ -381,6 +387,7 @@ function renderRo(ro, settings) {
     <p class="invoice-only">${esc(settings.invoice_footer)}</p>`;
 
   const refresh = (r) => renderRo(r, settings);
+  wireTextPanel(ro, refresh);
   on('.status', 'click', async (e, el) => refresh(await api(`/api/ros/${ro.id}/status`, { method: 'POST', body: { status: el.dataset.s } })));
   on('#hdr', 'submit', async (e) => {
     e.preventDefault(); const b = formData(e.target);
@@ -422,6 +429,78 @@ function renderRo(ro, settings) {
     refresh(await api(`/api/ros/${ro.id}/payments`, { method: 'POST', body: { amount_cents: toCents(b.amount), method: b.method, reference: b.reference } })); toast('Payment recorded');
   });
   on('.delpay', 'click', async (e, el) => { if (confirm('Remove this payment?')) refresh(await api(`/api/ros/${ro.id}/payments/${el.dataset.id}`, { method: 'DELETE' })); });
+}
+
+
+// ---------------- texting ----------------
+let msgStatus = null;
+async function messagingStatus() { if (!msgStatus) msgStatus = await api('/api/messaging/status'); return msgStatus; }
+async function refreshUnread() {
+  try {
+    const { count } = await api('/api/unread');
+    document.querySelectorAll('.unread-badge').forEach((b) => { b.textContent = count; b.hidden = !count; });
+  } catch { /* not signed in yet */ }
+}
+setInterval(() => { if (!location.hash.startsWith('#/login') && document.visibilityState === 'visible') refreshUnread(); }, 30000);
+
+const KIND_LABEL = { estimate: 'Estimate link', ready: 'Ready for pickup', pay: 'Payment link', review: 'Review request', chat: '', system: 'System' };
+const bubble = (m) => `<div class="bubble ${m.direction}"><div>${esc(m.body).replace(/(https?:\/\/[^\s<]+)/g, '<a href="$1" target="_blank" rel="noopener">$1</a>')}</div>
+  <div class="meta">${esc(fmtDate(m.created_at))}${m.kind && KIND_LABEL[m.kind] ? ' · ' + esc(KIND_LABEL[m.kind]) : ''}${m.ro_number ? ` · <a href="#/ro/${m.ro_id}">RO #${m.ro_number}</a>` : ''}${m.direction === 'out' ? ' · ' + esc(m.status) + (m.error ? ' ' + esc(m.error) : '') : ''}</div></div>`;
+
+async function viewTexts(phoneParam) {
+  const [convos, st] = await Promise.all([api('/api/conversations'), messagingStatus()]);
+  const phone = phoneParam ? decodeURIComponent(phoneParam) : '';
+  const thread = phone ? await api('/api/messages?phone=' + encodeURIComponent(phone)) : null;
+  $app.innerHTML = `<div class="toolbar"><h1 style="margin:0">Texts</h1><span class="spacer"></span>
+      ${st.sms.live ? `<span class="pill paid">Live texting (${esc(st.sms.name)})</span>` : `<span class="pill waiting_parts">Test mode: texts are not really sent</span>`}</div>
+    <div class="texts">
+      <div class="panel convos"><form id="newconvo" class="row" style="margin-bottom:8px"><div><input name="phone" placeholder="New text to phone #"></div><div style="flex:0 0 auto"><button class="small">Open</button></div></form>
+        ${convos.map((c) => `<a class="convo ${phone && c.phone === phone ? 'on' : ''}" href="#/texts/${encodeURIComponent(c.phone)}">
+          <b>${esc(c.customer_id ? custName(c) : c.phone)}</b>${c.unread ? ` <span class="badge">${c.unread}</span>` : ''}${c.opted_out ? ' <span class="pill declined">STOP</span>' : ''}
+          <div class="muted">${c.last_direction === 'in' ? '' : 'You: '}${esc((c.last_body || '').slice(0, 60))}</div><div class="muted small">${esc(fmtDate(c.last_at))}</div></a>`).join('') || '<p class="muted">No texts yet.</p>'}
+        ${st.sms.live ? '' : `<form id="sim" class="sim"><h2>Test: pretend a customer texted</h2><input name="from" placeholder="Their phone #" value="${esc(phone)}"><input name="body" placeholder="Message (try STOP or HELP)"><button class="small secondary">Simulate reply</button></form>`}
+      </div>
+      <div class="panel thread">${thread ? `
+        <div class="toolbar"><h2 style="margin:0">${thread.customer ? `<a href="#/customers/${thread.customer.id}">${esc(custName(thread.customer))}</a> · ` : ''}${esc(thread.phone)}</h2>
+          ${thread.opted_out ? '<span class="pill declined">Replied STOP: can\'t text</span>' : thread.customer && !thread.customer.text_ok ? '<span class="pill waiting_parts">No texting consent on file</span>' : ''}</div>
+        <div class="bubbles" id="bubbles">${thread.messages.map(bubble).join('') || '<p class="muted">No messages yet.</p>'}</div>
+        <form id="reply" class="reply"><textarea name="body" placeholder="Type a text..." maxlength="1000"></textarea><div><span class="muted small" id="seg"></span><button>Send</button></div></form>`
+        : '<p class="muted">Pick a conversation.</p>'}</div>
+    </div>`;
+  const bb = document.getElementById('bubbles'); if (bb) bb.scrollTop = bb.scrollHeight;
+  on('#newconvo', 'submit', (e) => { e.preventDefault(); const p = formData(e.target).phone; if (p) location.hash = '#/texts/' + encodeURIComponent(p.trim()); });
+  on('#sim', 'submit', async (e) => { e.preventDefault(); await api('/api/test/inbound', { method: 'POST', body: formData(e.target) }); toast('Simulated text received'); viewTexts(phoneParam); refreshUnread(); });
+  const ta = $app.querySelector('#reply textarea');
+  if (ta) ta.addEventListener('input', () => { const n = ta.value.length; document.getElementById('seg').textContent = n ? `${n} chars · ${Math.ceil(n / 153) || 1} text${n > 160 ? 's' : ''}` : ''; });
+  on('#reply', 'submit', async (e) => { e.preventDefault(); await api('/api/messages', { method: 'POST', body: { phone: thread.phone, body: formData(e.target).body } }); viewTexts(phoneParam); });
+  refreshUnread();
+}
+
+function textPanel(ro) {
+  const paid = ro.status === 'paid', inv = ro.status === 'invoiced';
+  return `<div class="panel no-print"><h2>Text the customer</h2>
+    ${!ro.phone ? '<p class="muted">No phone number on file.</p>' : !ro.text_ok ? `<p class="muted">This customer hasn't agreed to texts. Ask them, then tick "OK to text" on <a href="#/customers/${ro.customer_id}">their record</a>.</p>` : `
+    <div class="toolbar">
+      ${['estimate', 'approved'].includes(ro.status) ? '<button class="secondary small tpl" data-k="estimate">Send estimate for approval</button>' : ''}
+      ${['ready', 'invoiced'].includes(ro.status) ? '<button class="secondary small tpl" data-k="ready">Ready for pickup</button>' : ''}
+      ${inv ? '<button class="secondary small tpl" data-k="pay">Send payment link</button>' : ''}
+      ${paid ? `<button class="secondary small tpl" data-k="review">${ro.review_requested_at ? 'Ask for review again' : 'Ask for a review'}</button>` : ''}
+      <a class="btn secondary small" href="#/texts/${encodeURIComponent(ro.phone)}">Open conversation</a></div>
+    <form id="textro" hidden><input type="hidden" name="kind"><textarea name="body" rows="3"></textarea>
+      <div class="toolbar" style="margin-top:6px"><span class="muted small">Edit if you like, then send to ${esc(ro.phone)}.</span><span class="spacer"></span><button type="button" class="secondary small" id="textcancel">Cancel</button><button class="small">Send text</button></div></form>`}
+  </div>`;
+}
+function wireTextPanel(ro, refresh) {
+  on('.tpl', 'click', async (e, el) => {
+    const p = await api(`/api/ros/${ro.id}/text-preview?kind=${el.dataset.k}`);
+    const f = document.getElementById('textro'); f.hidden = false; f.kind.value = el.dataset.k; f.body.value = p.body; f.body.focus();
+  });
+  on('#textcancel', 'click', () => (document.getElementById('textro').hidden = true));
+  on('#textro', 'submit', async (e) => {
+    e.preventDefault(); const b = formData(e.target);
+    const r = await api(`/api/ros/${ro.id}/text`, { method: 'POST', body: b });
+    toast((await messagingStatus()).sms.live ? 'Text sent' : 'Text logged (test mode, not really sent)'); refresh(r);
+  });
 }
 
 // ---------------- schedule ----------------
@@ -500,6 +579,13 @@ async function viewSettings() {
       <div class="row"><div><label>Invoice footer</label><input name="invoice_footer" value="${esc(s.invoice_footer)}"></div></div>
       <p class="muted">Check the tax rate and what is taxable with the shop's accountant. The app applies exactly what is set here.</p>
       <button>Save settings</button></form>
+    <form id="textset" class="panel"><h2>Texting and online payments</h2>
+      <div id="provstatus" class="muted">Checking...</div>
+      <div class="row"><div><label>Google review link (sent in review requests)</label><input name="google_review_url" value="${esc(s.google_review_url)}" placeholder="https://g.page/r/..."></div></div>
+      <div class="row"><div><label><input type="checkbox" name="auto_review_request" ${s.auto_review_request === '1' ? 'checked' : ''} style="width:auto" data-bool> Automatically text a review request when a ticket is paid in full</label></div></div>
+      <p class="muted small">Templates. Placeholders: {first} {vehicle} {shop} {phone} {balance} {link} {review} {number}</p>
+      ${['estimate', 'ready', 'pay', 'review', 'help'].map((k) => `<div class="row"><div><label>${{ estimate: 'Estimate for approval', ready: 'Ready for pickup', pay: 'Payment link', review: 'Review request', help: 'Auto-reply to HELP' }[k]}</label><textarea name="tpl_${k}" rows="2">${esc(s['tpl_' + k])}</textarea></div></div>`).join('')}
+      <button>Save texting settings</button></form>
     <div class="panel"><h2>Employees</h2><table>${employees.map((e) => `<tr><td>${esc(e.name)}</td><td>${esc(e.role)}</td><td>${e.active ? '' : '<span class="muted">inactive</span>'}</td>
       <td class="num"><button class="small secondary act" data-id="${e.id}">${e.active ? 'Deactivate' : 'Activate'}</button></td></tr>`).join('')}</table>
       <form id="emp" class="row" style="margin-top:8px"><div><label>Name</label><input name="name" required></div>
@@ -521,6 +607,16 @@ async function viewSettings() {
     }
     try { JSON.parse(body.parts_matrix || '[]'); } catch { throw new Error('The parts matrix is not valid JSON'); }
     await api('/api/settings', { method: 'PUT', body }); toast('Settings saved');
+  });
+  messagingStatus().then((st) => {
+    const line = (label, p, setup) => `<p><b>${label}:</b> ${p.error ? `<span style="color:var(--bad)">${esc(p.error)}</span>` : p.live ? `live (${esc(p.name)})` : `test mode, nothing is really sent or charged. ${setup}`}</p>`;
+    document.getElementById('provstatus').innerHTML = line('Texting', st.sms, 'Add the Twilio keys to go live.') + line('Card payments', st.pay, 'Add the Stripe keys to go live.') +
+      `<details><summary>Webhook addresses for the provider dashboards</summary><p class="small">Twilio incoming messages: <code>${esc(st.webhooks.sms)}</code><br>Twilio status callback: <code>${esc(st.webhooks.sms_status)}</code><br>Stripe events (checkout.session.completed): <code>${esc(st.webhooks.pay)}</code></p></details>`;
+  }).catch((err) => (document.getElementById('provstatus').textContent = err.message));
+  on('#textset', 'submit', async (e) => {
+    e.preventDefault(); const body = {};
+    for (const el of e.target.elements) { if (!el.name) continue; body[el.name] = el.dataset.bool !== undefined ? (el.checked ? '1' : '0') : el.value; }
+    await api('/api/settings', { method: 'PUT', body }); toast('Texting settings saved');
   });
   on('#emp', 'submit', async (e) => { e.preventDefault(); await api('/api/employees', { method: 'POST', body: formData(e.target) }); viewSettings(); });
   on('.act', 'click', async (e, el) => { const x = employees.find((y) => y.id === Number(el.dataset.id)); await api(`/api/employees/${x.id}`, { method: 'PUT', body: { ...x, active: !x.active } }); viewSettings(); });

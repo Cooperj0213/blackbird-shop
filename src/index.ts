@@ -3,8 +3,10 @@ import type { Context, Next } from 'hono';
 import { getSignedCookie, setSignedCookie, deleteCookie } from 'hono/cookie';
 import { computeTotals, suggestPartPrice, type Line, type MatrixRow, type Settings } from './calc';
 import { parseCsv, mapHeaders, toRecords, customerKey, digits } from './csv';
+import { smsProvider, payProvider, toE164, randomToken, fillTemplate, type ProviderEnv } from './providers';
+import { estimatePage, payPage, messagePage, testPayPage } from './pages';
 
-type Env = {
+type Env = ProviderEnv & {
   DB: D1Database;
   ASSETS: Fetcher;
   APP_PASSWORD: string;
@@ -165,11 +167,15 @@ app.post('/api/customers', async (c) => {
   const b = await c.req.json<any>();
   if (!b.first_name && !b.last_name && !b.company) throw new ApiError(400, 'Enter a name or company');
   const r = await run(c.env.DB, `INSERT INTO customers (${CUST_FIELDS.join(',')}) VALUES (${CUST_FIELDS.map(() => '?').join(',')})`, ...pick(b, CUST_FIELDS));
+  if (b.text_ok) await run(c.env.DB, `UPDATE customers SET text_ok_at = datetime('now') WHERE id = ?`, r.meta.last_row_id);
   return c.json({ id: r.meta.last_row_id });
 });
 app.put('/api/customers/:id', async (c) => {
   const b = await c.req.json<any>();
-  await run(c.env.DB, `UPDATE customers SET ${CUST_FIELDS.map((f) => `${f} = ?`).join(',')} WHERE id = ?`, ...pick(b, CUST_FIELDS), intId(c.req.param('id')));
+  const id = intId(c.req.param('id'));
+  await run(c.env.DB, `UPDATE customers SET ${CUST_FIELDS.map((f) => `${f} = ?`).join(',')} WHERE id = ?`, ...pick(b, CUST_FIELDS), id);
+  // Keep a record of when texting consent was given (or cleared).
+  await run(c.env.DB, `UPDATE customers SET text_ok_at = CASE WHEN text_ok = 1 THEN COALESCE(text_ok_at, datetime('now')) ELSE NULL END WHERE id = ?`, id);
   return c.json({ ok: true });
 });
 
@@ -333,12 +339,22 @@ app.post('/api/ros/:id/payments', async (c) => {
   const amount = Math.round(num(b.amount_cents));
   if (amount <= 0) throw new ApiError(400, 'Payment must be more than zero');
   if (!['cash', 'card', 'check', 'other'].includes(b.method)) throw new ApiError(400, 'Pick cash, card, check or other');
-  await run(c.env.DB, 'INSERT INTO payments (ro_id, amount_cents, method, reference) VALUES (?, ?, ?, ?)', id, amount, b.method, b.reference ?? '');
-  const ro = await getRo(c.env.DB, id);
-  if (ro.status === 'invoiced' && ro.balance_cents <= 0)
-    await run(c.env.DB, `UPDATE repair_orders SET status = 'paid', paid_at = datetime('now'), updated_at = datetime('now') WHERE id = ?`, id);
+  await recordPayment(c.env, new URL(c.req.url).origin, id, amount, b.method, b.reference ?? '');
   return c.json(await getRo(c.env.DB, id));
 });
+
+/** Record a payment, mark the RO paid when the balance hits zero, and send the review request if that's turned on. */
+async function recordPayment(env: Env, origin: string, roId: number, amount: number, method: string, reference: string) {
+  await run(env.DB, 'INSERT INTO payments (ro_id, amount_cents, method, reference) VALUES (?, ?, ?, ?)', roId, amount, method, reference);
+  const ro = await getRo(env.DB, roId);
+  if (ro.status === 'invoiced' && ro.balance_cents <= 0) {
+    await run(env.DB, `UPDATE repair_orders SET status = 'paid', paid_at = datetime('now'), updated_at = datetime('now') WHERE id = ?`, roId);
+    const s = await loadSettings(env.DB);
+    if (s.auto_review_request === '1' && s.google_review_url && !ro.review_requested_at && ro.text_ok) {
+      try { await sendRoText(env, origin, roId, 'review'); } catch (e) { console.error('auto review request failed', e); }
+    }
+  }
+}
 app.delete('/api/ros/:id/payments/:pid', async (c) => {
   const id = intId(c.req.param('id'));
   await run(c.env.DB, 'DELETE FROM payments WHERE id = ? AND ro_id = ?', intId(c.req.param('pid')), id);
@@ -491,6 +507,268 @@ app.post('/api/import/followup', async (c) => {
     mapped_columns: Object.fromEntries(Object.entries(mapping.columns).map(([k, i]) => [k, rows[0][i as number]])),
     ignored_columns: mapping.unmapped,
   });
+});
+
+// ---------- texting, customer links, online payments ----------
+const LINK_DAYS = { estimate: 30, pay: 14 } as const;
+const STOP_WORDS = ['STOP', 'STOPALL', 'UNSUBSCRIBE', 'CANCEL', 'END', 'QUIT', 'REVOKE', 'OPTOUT'];
+const START_WORDS = ['START', 'UNSTOP', 'YES', 'OPTIN'];
+
+async function makeLink(db: D1Database, roId: number, kind: 'estimate' | 'pay') {
+  const token = randomToken();
+  await run(db, `INSERT INTO customer_links (token, ro_id, kind, expires_at) VALUES (?, ?, ?, datetime('now', ?))`, token, roId, kind, `+${LINK_DAYS[kind]} days`);
+  return token;
+}
+async function getLink(db: D1Database, token: string, kind: 'estimate' | 'pay') {
+  const l = await first<any>(db, `SELECT * FROM customer_links WHERE token = ? AND kind = ? AND expires_at > datetime('now')`, token, kind);
+  return l;
+}
+
+/** Build the text for a ticket from a template. Creates the customer link the text needs. */
+async function buildRoText(env: Env, origin: string, roId: number, kind: string) {
+  const ro = await getRo(env.DB, roId);
+  const s = await loadSettings(env.DB);
+  const vars: Record<string, string> = {
+    first: ro.first_name || ro.company || 'there', shop: s.shop_name, phone: s.shop_phone,
+    vehicle: [ro.year, ro.make, ro.model].filter(Boolean).join(' ') || 'vehicle',
+    balance: '$' + (Math.max(0, ro.balance_cents) / 100).toFixed(2), review: s.google_review_url, number: String(ro.number),
+  };
+  if (kind === 'estimate') {
+    if (!ro.lines.length) throw new ApiError(400, 'Add work to the estimate before texting it');
+    vars.link = `${origin}/e/${await makeLink(env.DB, roId, 'estimate')}`;
+  }
+  if (kind === 'pay') {
+    if (ro.status !== 'invoiced') throw new ApiError(400, 'Invoice the ticket before sending a payment link');
+    if (ro.balance_cents <= 0) throw new ApiError(400, 'Nothing is owed on this ticket');
+    vars.link = `${origin}/p/${await makeLink(env.DB, roId, 'pay')}`;
+  }
+  if (kind === 'review' && !s.google_review_url) throw new ApiError(400, 'Add the Google review link in Settings first');
+  const tpl = s[`tpl_${kind}`];
+  if (!tpl) throw new ApiError(400, 'Unknown text type');
+  return { ro, body: fillTemplate(tpl, vars) };
+}
+
+/** Send one text and log it. Refuses numbers that opted out and customers without texting consent. */
+async function sendText(env: Env, origin: string, o: { customerId: number | null; roId?: number | null; phone: string; body: string; kind?: string; skipConsent?: boolean }) {
+  const phone = toE164(o.phone);
+  if (!phone) throw new ApiError(400, 'That phone number is not a valid mobile number');
+  if (!o.body.trim()) throw new ApiError(400, 'Type a message');
+  if (await first(env.DB, 'SELECT 1 FROM sms_optouts WHERE phone = ?', phone)) throw new ApiError(409, 'This number replied STOP. It can only get texts again if the customer texts START.');
+  if (o.customerId && !o.skipConsent) {
+    const cust = await first<any>(env.DB, 'SELECT text_ok FROM customers WHERE id = ?', o.customerId);
+    if (!cust?.text_ok) throw new ApiError(409, 'This customer has not agreed to texts. Tick "OK to text" on their record once they agree.');
+  }
+  const sms = smsProvider(env);
+  const r = await sms.send(phone, o.body.trim(), sms.live ? `${origin}/hooks/sms-status` : undefined);
+  await run(env.DB, `INSERT INTO messages (customer_id, ro_id, direction, phone, body, kind, provider, provider_id, status, error)
+                     VALUES (?, ?, 'out', ?, ?, ?, ?, ?, ?, ?)`,
+    o.customerId, o.roId ?? null, phone, o.body.trim(), o.kind || 'chat', r.provider, r.id, r.status, r.error || '');
+  if (r.status === 'failed') throw new ApiError(502, 'Text not sent: ' + (r.error || 'provider error'));
+  return r;
+}
+
+async function sendRoText(env: Env, origin: string, roId: number, kind: string, bodyOverride?: string) {
+  const { ro, body } = await buildRoText(env, origin, roId, kind);
+  const r = await sendText(env, origin, { customerId: ro.customer_id, roId, phone: ro.phone, body: bodyOverride || body, kind });
+  if (kind === 'review') await run(env.DB, `UPDATE repair_orders SET review_requested_at = datetime('now') WHERE id = ?`, roId);
+  return r;
+}
+
+async function customerByPhone(db: D1Database, phone: string) {
+  const ten = phone.replace(/\D/g, '').slice(-10);
+  const rows = await all<any>(db, 'SELECT id, phone FROM customers WHERE phone <> \'\' ORDER BY id DESC');
+  return rows.find((r) => r.phone.replace(/\D/g, '').slice(-10) === ten) || null;
+}
+
+async function receiveText(env: Env, origin: string, m: { from: string; body: string; id: string; provider: string }) {
+  if (!m.from) return;
+  const cust = await customerByPhone(env.DB, m.from);
+  const openRo = cust ? await first<any>(env.DB, `SELECT id FROM repair_orders WHERE customer_id = ? AND status NOT IN ('paid','declined') ORDER BY updated_at DESC LIMIT 1`, cust.id) : null;
+  await run(env.DB, `INSERT INTO messages (customer_id, ro_id, direction, phone, body, provider, provider_id, status) VALUES (?, ?, 'in', ?, ?, ?, ?, 'received')`,
+    cust?.id ?? null, openRo?.id ?? null, m.from, m.body, m.provider, m.id);
+  const word = m.body.trim().toUpperCase();
+  if (STOP_WORDS.includes(word)) await run(env.DB, 'INSERT INTO sms_optouts (phone) VALUES (?) ON CONFLICT(phone) DO NOTHING', m.from);
+  else if (START_WORDS.includes(word)) await run(env.DB, 'DELETE FROM sms_optouts WHERE phone = ?', m.from);
+  else if (word === 'HELP' || word === 'INFO') {
+    const s = await loadSettings(env.DB);
+    try { await sendText(env, origin, { customerId: cust?.id ?? null, phone: m.from, body: fillTemplate(s.tpl_help, { shop: s.shop_name, phone: s.shop_phone }), kind: 'system', skipConsent: true }); }
+    catch (e) { console.error('HELP reply failed', e); }
+  }
+}
+
+// Staff API
+app.get('/api/messaging/status', (c) => {
+  let sms = { name: 'test', live: false, error: '' }, pay = { name: 'test', live: false, error: '' };
+  try { const p = smsProvider(c.env); sms = { name: p.name, live: p.live, error: '' }; } catch (e: any) { sms.error = e.message; }
+  try { const p = payProvider(c.env); pay = { name: p.name, live: p.live, error: '' }; } catch (e: any) { pay.error = e.message; }
+  const origin = new URL(c.req.url).origin;
+  return c.json({ sms, pay, webhooks: { sms: `${origin}/hooks/sms`, sms_status: `${origin}/hooks/sms-status`, pay: `${origin}/hooks/pay` } });
+});
+
+app.get('/api/conversations', async (c) => c.json(await all(c.env.DB, `
+  SELECT m.phone, m.customer_id, c.first_name, c.last_name, c.company, m.body AS last_body, m.direction AS last_direction, m.created_at AS last_at,
+         (SELECT COUNT(*) FROM messages u WHERE u.phone = m.phone AND u.direction = 'in' AND u.read_at IS NULL) AS unread,
+         EXISTS(SELECT 1 FROM sms_optouts o WHERE o.phone = m.phone) AS opted_out
+  FROM messages m LEFT JOIN customers c ON c.id = m.customer_id
+  WHERE m.id = (SELECT MAX(id) FROM messages x WHERE x.phone = m.phone)
+  ORDER BY m.id DESC LIMIT 200`)));
+
+app.get('/api/unread', async (c) => c.json(await first(c.env.DB, `SELECT COUNT(*) AS count FROM messages WHERE direction = 'in' AND read_at IS NULL`)));
+
+app.get('/api/messages', async (c) => {
+  const phone = toE164(c.req.query('phone') || '');
+  if (!phone) throw new ApiError(400, 'phone required');
+  await run(c.env.DB, `UPDATE messages SET read_at = datetime('now') WHERE phone = ? AND direction = 'in' AND read_at IS NULL`, phone);
+  const msgs = await all(c.env.DB, `SELECT m.*, r.number AS ro_number FROM messages m LEFT JOIN repair_orders r ON r.id = m.ro_id WHERE m.phone = ? ORDER BY m.id`, phone);
+  const cust = await customerByPhone(c.env.DB, phone);
+  const customer = cust ? await first(c.env.DB, 'SELECT * FROM customers WHERE id = ?', cust.id) : null;
+  const opted_out = !!(await first(c.env.DB, 'SELECT 1 FROM sms_optouts WHERE phone = ?', phone));
+  return c.json({ phone, customer, opted_out, messages: msgs });
+});
+
+app.post('/api/messages', async (c) => {
+  const b = await c.req.json<{ phone: string; body: string; ro_id?: number }>();
+  const cust = await customerByPhone(c.env.DB, toE164(b.phone));
+  await sendText(c.env, new URL(c.req.url).origin, { customerId: cust?.id ?? null, roId: b.ro_id ?? null, phone: b.phone, body: b.body });
+  return c.json({ ok: true });
+});
+
+app.get('/api/ros/:id/text-preview', async (c) => {
+  const { ro, body } = await buildRoText(c.env, new URL(c.req.url).origin, intId(c.req.param('id')), c.req.query('kind') || '');
+  return c.json({ body, phone: ro.phone, text_ok: !!ro.text_ok });
+});
+app.post('/api/ros/:id/text', async (c) => {
+  const id = intId(c.req.param('id'));
+  const b = await c.req.json<{ kind: string; body?: string }>();
+  const ro = await getRo(c.env.DB, id);
+  await sendText(c.env, new URL(c.req.url).origin, { customerId: ro.customer_id, roId: id, phone: ro.phone, body: b.body || '', kind: b.kind || 'chat' });
+  if (b.kind === 'review') await run(c.env.DB, `UPDATE repair_orders SET review_requested_at = datetime('now') WHERE id = ?`, id);
+  return c.json(await getRo(c.env.DB, id));
+});
+
+// Test mode only: pretend a customer texted the shop.
+app.post('/api/test/inbound', async (c) => {
+  const sms = smsProvider(c.env);
+  if (sms.live) throw new ApiError(400, 'Only available in test mode');
+  const m = await sms.parseInbound(c.req.raw, '');
+  if (!m?.from) throw new ApiError(400, 'Enter a valid phone number');
+  await receiveText(c.env, new URL(c.req.url).origin, { ...m, provider: 'test' });
+  return c.json({ ok: true });
+});
+
+// Provider webhooks (public; each checks the provider's signature)
+app.post('/hooks/sms', async (c) => {
+  const sms = smsProvider(c.env);
+  if (!sms.live) return c.text('Texting is in test mode', 404);
+  const m = await sms.parseInbound(c.req.raw, c.req.url);
+  if (!m) return c.text('Bad signature', 403);
+  await receiveText(c.env, new URL(c.req.url).origin, { ...m, provider: sms.name });
+  return sms.inboundReply();
+});
+app.post('/hooks/sms-status', async (c) => {
+  const sms = smsProvider(c.env);
+  if (!sms.live) return c.text('Texting is in test mode', 404);
+  const u = await sms.parseStatus(c.req.raw, c.req.url);
+  if (!u) return c.text('Bad signature', 403);
+  if (u.id) await run(c.env.DB, `UPDATE messages SET status = ?, error = COALESCE(?, error) WHERE provider_id = ?`, u.status, u.error ?? null, u.id);
+  return c.text('ok');
+});
+app.post('/hooks/pay', async (c) => {
+  const pay = payProvider(c.env);
+  if (!pay.live) return c.text('Payments are in test mode', 404);
+  let evt;
+  try { evt = await pay.parseWebhook(c.req.raw); } catch { return c.text('Bad signature', 400); }
+  if (evt) await completePayment(c.env, new URL(c.req.url).origin, pay.name, evt.ref, evt.amountCents);
+  return c.text('ok');
+});
+
+async function completePayment(env: Env, origin: string, provider: string, ref: string, amountCents: number) {
+  const sess = await first<any>(env.DB, 'SELECT * FROM payment_sessions WHERE provider = ? AND provider_ref = ?', provider, ref);
+  if (!sess || sess.status === 'paid') return false; // unknown or already handled (webhooks can repeat)
+  const upd = await run(env.DB, `UPDATE payment_sessions SET status = 'paid', paid_at = datetime('now') WHERE id = ? AND status = 'open'`, sess.id);
+  if (!upd.meta.changes) return false;
+  await recordPayment(env, origin, sess.ro_id, amountCents || sess.amount_cents, 'card', `${provider} ${ref}`);
+  return true;
+}
+
+// Customer-facing pages
+const html = (body: string, status = 200) => new Response(body, { status, headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' } });
+
+app.get('/e/:token', async (c) => {
+  const link = await getLink(c.env.DB, c.req.param('token'), 'estimate');
+  const s = await loadSettings(c.env.DB);
+  if (!link) return html(messagePage(s, 'This link has expired', 'Please call or text the shop for a new one.'), 404);
+  const ro = await getRo(c.env.DB, link.ro_id);
+  const approval = await first<any>(c.env.DB, 'SELECT * FROM approvals WHERE ro_id = ? ORDER BY id DESC LIMIT 1', link.ro_id);
+  return html(estimatePage(s, ro, approval, computeTotals, calcSettings(s)));
+});
+app.post('/e/:token', async (c) => {
+  const db = c.env.DB;
+  const link = await getLink(db, c.req.param('token'), 'estimate');
+  const s = await loadSettings(db);
+  if (!link) return html(messagePage(s, 'This link has expired', 'Please call or text the shop for a new one.'), 404);
+  const ro = await getRo(db, link.ro_id);
+  if (!['estimate', 'approved'].includes(ro.status)) return html(messagePage(s, 'Work is already under way', 'Call the shop if you need to change anything.'));
+  const form = await c.req.formData();
+  const name = String(form.get('name') || '').trim().slice(0, 100);
+  if (!name) return html(messagePage(s, 'Please type your name', 'Go back and type your name to approve.'), 400);
+  const jobs = new Set(form.getAll('job').map(String));
+  const approvedIds: number[] = [], declinedIds: number[] = [];
+  for (const l of ro.lines as any[]) (jobs.has(l.job || `line-${l.id}`) ? approvedIds : declinedIds).push(l.id);
+  if (!approvedIds.length) return html(messagePage(s, 'Nothing was selected', 'Go back and tick the work you want done, or call the shop.'), 400);
+  const stmts = [
+    ...approvedIds.map((id) => db.prepare('UPDATE ro_lines SET approved = 1 WHERE id = ? AND ro_id = ?').bind(id, ro.id)),
+    ...declinedIds.map((id) => db.prepare('UPDATE ro_lines SET approved = 0 WHERE id = ? AND ro_id = ?').bind(id, ro.id)),
+  ];
+  await db.batch(stmts);
+  const t = computeTotals(await all<Line>(db, 'SELECT * FROM ro_lines WHERE ro_id = ?', ro.id), calcSettings(s));
+  await run(db, `INSERT INTO approvals (ro_id, name, approved_line_ids, declined_line_ids, total_cents, ip) VALUES (?, ?, ?, ?, ?, ?)`,
+    ro.id, name, JSON.stringify(approvedIds), JSON.stringify(declinedIds), t.total_cents, c.req.header('cf-connecting-ip') || '');
+  await run(db, `UPDATE repair_orders SET status = 'approved', approved_at = datetime('now'), updated_at = datetime('now') WHERE id = ?`, ro.id);
+  await run(db, `UPDATE customer_links SET used_at = datetime('now') WHERE token = ?`, link.token);
+  await run(db, `INSERT INTO messages (customer_id, ro_id, direction, phone, body, kind, status, read_at) VALUES (?, ?, 'in', ?, ?, 'system', 'received', NULL)`,
+    ro.customer_id, ro.id, toE164(ro.phone) || ro.phone || 'web', `Approved estimate #${ro.number} online as "${name}" (${approvedIds.length} approved, ${declinedIds.length} declined, total $${(t.total_cents / 100).toFixed(2)})`);
+  return html(messagePage(s, 'Thank you, ' + name.split(' ')[0] + '!', `Your approval for $${(t.total_cents / 100).toFixed(2)} was sent to ${s.shop_name}. We'll text you with updates.`));
+});
+
+app.get('/p/:token', async (c) => {
+  const link = await getLink(c.env.DB, c.req.param('token'), 'pay');
+  const s = await loadSettings(c.env.DB);
+  if (!link) return html(messagePage(s, 'This link has expired', 'Please call or text the shop for a new one.'), 404);
+  const ro = await getRo(c.env.DB, link.ro_id);
+  return html(payPage(s, ro, c.req.query('status') || ''));
+});
+app.post('/p/:token', async (c) => {
+  const token = c.req.param('token');
+  const link = await getLink(c.env.DB, token, 'pay');
+  const s = await loadSettings(c.env.DB);
+  if (!link) return html(messagePage(s, 'This link has expired', 'Please call or text the shop for a new one.'), 404);
+  const ro = await getRo(c.env.DB, link.ro_id);
+  if (ro.balance_cents <= 0) return c.redirect(`/p/${token}?status=paid`, 303);
+  const origin = new URL(c.req.url).origin;
+  const pay = payProvider(c.env);
+  const co = await pay.createCheckout({
+    roId: ro.id, roNumber: ro.number, amountCents: ro.balance_cents, email: ro.email || undefined,
+    description: `${s.shop_name} invoice #${ro.number}`,
+    successUrl: `${origin}/p/${token}?status=done`, cancelUrl: `${origin}/p/${token}?status=cancelled`,
+  });
+  await run(c.env.DB, 'INSERT INTO payment_sessions (ro_id, provider, provider_ref, amount_cents) VALUES (?, ?, ?, ?)', ro.id, co.provider, co.ref, ro.balance_cents);
+  return c.redirect(co.url, 303);
+});
+
+// Built-in checkout for test mode only. Refuses to work once a real payment provider is set up.
+app.get('/pay/test/:ref', async (c) => {
+  if (payProvider(c.env).live) return c.text('Not found', 404);
+  const sess = await first<any>(c.env.DB, `SELECT * FROM payment_sessions WHERE provider = 'test' AND provider_ref = ?`, c.req.param('ref'));
+  if (!sess) return c.text('Not found', 404);
+  return html(testPayPage(await loadSettings(c.env.DB), sess, c.req.query('back') || '/', c.req.query('cancel') || '/'));
+});
+app.post('/pay/test/:ref', async (c) => {
+  if (payProvider(c.env).live) return c.text('Not found', 404);
+  const form = await c.req.formData();
+  const back = String(form.get('back') || '/');
+  await completePayment(c.env, new URL(c.req.url).origin, 'test', c.req.param('ref'), 0);
+  return c.redirect(back.startsWith('/') || back.startsWith(new URL(c.req.url).origin) ? back : '/', 303);
 });
 
 // Everything else is the web app.

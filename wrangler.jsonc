@@ -3,7 +3,7 @@
   "name": "blackbird-shop",
   "main": "src/index.ts",
   "compatibility_date": "2026-12-01",
-  "assets": { "directory": "./public", "binding": "ASSETS", "run_worker_first": ["/api/*"] },
+  "assets": { "directory": "./public", "binding": "ASSETS", "run_worker_first": ["/api/*", "/hooks/*", "/e/*", "/p/*", "/pay/*"] },
   "d1_databases": [
     { "binding": "DB", "database_name": "blackbird-shop", "database_id": "ea74333a-689a-4109-892c-fa32b58db3ea", "migrations_dir": "migrations" }
   ],

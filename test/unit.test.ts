@@ -54,3 +54,39 @@ test('csv: quotes, commas, CRLF, BOM, name splitting, header aliases', () => {
   assert.equal(b.first_name, 'Jane'); assert.equal(b.last_name, 'Doe');
   assert.equal(customerKey(a), customerKey({ ...a, phone: '636.555.1212' }));
 });
+
+import { TwilioSms, StripePay, toE164, fillTemplate } from '../src/providers.ts';
+import { createHmac } from 'node:crypto';
+
+test('phone numbers normalize to E.164', () => {
+  assert.equal(toE164('(636) 555-1212'), '+16365551212');
+  assert.equal(toE164('1-636-555-1212'), '+16365551212');
+  assert.equal(toE164('555-1212'), '');
+});
+
+test('Twilio signature matches an independent HMAC-SHA1 computation', async () => {
+  const url = 'https://shop.example/hooks/sms';
+  const params = { To: '+16365550000', From: '+16365551212', Body: 'Hi there', MessageSid: 'SM123' };
+  const data = url + 'Body' + 'Hi there' + 'From' + '+16365551212' + 'MessageSid' + 'SM123' + 'To' + '+16365550000';
+  const expected = createHmac('sha1', 'token123').update(data).digest('base64');
+  assert.equal(await TwilioSms.signature('token123', url, params), expected);
+  // Inbound parsing rejects a wrong signature and accepts the right one
+  const tw = new TwilioSms('AC1', 'token123', '+16365550000');
+  const mk = (sig: string) => new Request(url, { method: 'POST', headers: { 'x-twilio-signature': sig, 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams(params) });
+  assert.equal(await tw.parseInbound(mk('nope'), url), null);
+  assert.deepEqual(await tw.parseInbound(mk(expected), url), { from: '+16365551212', to: '+16365550000', body: 'Hi there', id: 'SM123' });
+});
+
+test('Stripe signature: valid, tampered, stale', async () => {
+  const body = '{"id":"evt_1","type":"checkout.session.completed"}';
+  const t = 1700000000;
+  const sig = createHmac('sha256', 'whsec_test').update(`${t}.${body}`).digest('hex');
+  assert.equal(await StripePay.verify(body, `t=${t},v1=${sig},v0=abc`, 'whsec_test', t + 10), true);
+  assert.equal(await StripePay.verify(body + ' ', `t=${t},v1=${sig}`, 'whsec_test', t + 10), false);
+  assert.equal(await StripePay.verify(body, `t=${t},v1=${sig}`, 'whsec_test', t + 1000), false);
+  assert.equal(await StripePay.verify(body, `v1=${sig}`, 'whsec_test', t), false);
+});
+
+test('templates fill placeholders', () => {
+  assert.equal(fillTemplate('Hi {first}, {vehicle} ready. {nope}', { first: 'Amy', vehicle: '2020 Camry' }), 'Hi Amy, 2020 Camry ready.');
+});
